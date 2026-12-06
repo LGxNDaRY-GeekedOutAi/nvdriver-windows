@@ -746,6 +746,35 @@ impl RmServer {
                         payload[RmAllocInlineHeader::SIZE..RmAllocInlineHeader::SIZE + 4]
                             .copy_from_slice(&h.to_le_bytes());
                     }
+                } else if hdr.class == rm_class::NV50_P2P && hdr.params_size >= 8 {
+                    let params = &mut payload[RmAllocInlineHeader::SIZE..need];
+                    let peer_hint = u32::from_le_bytes(params[4..8].try_into().unwrap());
+                    let resolved_peer = if self.peer_bar1(peer_hint).is_some() {
+                        Some(peer_hint)
+                    } else {
+                        self.peer_bar1[..self.peer_bar1_count.min(self.peer_bar1.len())]
+                            .iter()
+                            .find(|p| p.gpu_id != 0 && p.gpu_id != self.gpu_id && p.bar1_phys != 0)
+                            .map(|p| p.gpu_id)
+                    };
+                    if let Some(peer_gid) = resolved_peer {
+                        if let Ok(peer_info) = self.bind_p2p_link(hdr.h_root, h, peer_gid) {
+                            if params.len() >= 0x1c {
+                                let cur_bar1 =
+                                    u64::from_le_bytes(params[0x10..0x18].try_into().unwrap());
+                                if cur_bar1 == 0 {
+                                    params[0x10..0x18]
+                                        .copy_from_slice(&peer_info.bar1_phys.to_le_bytes());
+                                }
+                                let cur_sz =
+                                    u32::from_le_bytes(params[0x18..0x1c].try_into().unwrap());
+                                if cur_sz == 0 {
+                                    let clamped = peer_info.bar1_size.min(u32::MAX as u64) as u32;
+                                    params[0x18..0x1c].copy_from_slice(&clamped.to_le_bytes());
+                                }
+                            }
+                        }
+                    }
                 }
                 hdr.status = NvStatus::OK.0;
             }
@@ -3606,6 +3635,51 @@ mod tests {
             ),
             Err(NvStatus::OBJECT_NOT_FOUND)
         );
+
+        // 6. Escape-level RM_ALLOC_INLINE(NV50_P2P) auto-binds peer link & populates BAR1 address
+        let mut esc = vec![0u8; NVL_ESC_HEADER_BYTES + RmAllocInlineHeader::SIZE + 0x20];
+        NvlEscapeHeader {
+            signature: NVL_ESC_SIGNATURE,
+            version: 0x0001_0002,
+            size: esc.len() as u32,
+            client_signature: NVL_ESC_CLIENT_SIGNATURE,
+            escape_id: esc_id::RM_ALLOC_INLINE,
+            reserved0: [0; 3],
+            context_id: 0,
+            reserved1: [0; 3],
+        }
+        .encode(&mut esc[..NVL_ESC_HEADER_BYTES])
+        .unwrap();
+        let h_p2p_inline = 0x503b_0099;
+        RmAllocInlineHeader {
+            h_root: h_client,
+            h_parent: h_client,
+            h_new: h_p2p_inline,
+            class: rm_class::NV50_P2P,
+            params_size: 0x20,
+            status: 0,
+        }
+        .encode(&mut esc[NVL_ESC_HEADER_BYTES..NVL_ESC_HEADER_BYTES + RmAllocInlineHeader::SIZE])
+        .unwrap();
+        let p_off = NVL_ESC_HEADER_BYTES + RmAllocInlineHeader::SIZE;
+        esc[p_off..p_off + 4].copy_from_slice(&0x0100u32.to_le_bytes()); // local gpu
+        esc[p_off + 4..p_off + 8].copy_from_slice(&0x0200u32.to_le_bytes()); // peer RTX 4080
+        srv.dispatch_nvl_escape(None, &mut esc).unwrap();
+        assert_eq!(
+            u64::from_le_bytes(esc[p_off + 0x10..p_off + 0x18].try_into().unwrap()),
+            0x0000_0044_0000_0000
+        );
+        assert!(srv
+            .map_p2p_bar1_into_vaspace(
+                h_client,
+                h_p2p_inline,
+                0,
+                1,
+                crate::mmu::K4,
+                &mut bw_vas,
+                None,
+            )
+            .is_ok());
     }
 
     #[test]
