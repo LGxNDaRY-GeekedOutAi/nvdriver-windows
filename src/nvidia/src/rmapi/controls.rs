@@ -138,8 +138,23 @@ struct ChipSpecs {
 
 fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
     let family = identity.map_or(ArchFamily::Blackwell2, |id| id.arch_family);
-    match family {
-        ArchFamily::Blackwell2 => ChipSpecs {
+    let chip_id = identity.map_or(0, |id| id.boot_id.chip_id);
+    match (family, chip_id) {
+        (ArchFamily::Blackwell2, 0x1b3) => ChipSpecs {
+            name: b"NVIDIA GeForce RTX 5080\0",
+            short_name: b"GB203-A\0",
+            pci_device_id: 0x2c02,
+            vram_mb: 16 * 1024,
+            bus_width_bits: 256,
+            sm_count: 84,
+            max_threads_per_sm: 1536,
+            cc_major: 12,
+            cc_minor: 0,
+            pcie_gen: 5,
+            pcie_lanes: 16,
+            uses_gsp: true,
+        },
+        (ArchFamily::Blackwell2, _) => ChipSpecs {
             name: b"NVIDIA GeForce RTX 5090\0",
             short_name: b"GB202-A\0",
             pci_device_id: 0x2b85,
@@ -153,7 +168,7 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             pcie_lanes: 16,
             uses_gsp: true,
         },
-        ArchFamily::Volta => ChipSpecs {
+        (ArchFamily::Volta, _) => ChipSpecs {
             name: b"NVIDIA Tesla V100-SXM2-32GB\0",
             short_name: b"GV100\0",
             pci_device_id: 0x1db5,
@@ -167,7 +182,7 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             pcie_lanes: 16,
             uses_gsp: false,
         },
-        ArchFamily::Hopper => ChipSpecs {
+        (ArchFamily::Hopper, _) => ChipSpecs {
             name: b"NVIDIA H100\0",
             short_name: b"GH100\0",
             pci_device_id: 0x2330,
@@ -181,7 +196,7 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             pcie_lanes: 16,
             uses_gsp: true,
         },
-        ArchFamily::Blackwell1 => ChipSpecs {
+        (ArchFamily::Blackwell1, _) => ChipSpecs {
             name: b"NVIDIA B200\0",
             short_name: b"GB100\0",
             pci_device_id: 0x2901,
@@ -195,7 +210,35 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             pcie_lanes: 16,
             uses_gsp: true,
         },
-        ArchFamily::Ada => ChipSpecs {
+        (ArchFamily::Ada, 0x193) => ChipSpecs {
+            name: b"NVIDIA GeForce RTX 4080\0",
+            short_name: b"AD103-A\0",
+            pci_device_id: 0x2704,
+            vram_mb: 16 * 1024,
+            bus_width_bits: 256,
+            sm_count: 76,
+            max_threads_per_sm: 1536,
+            cc_major: 8,
+            cc_minor: 9,
+            pcie_gen: 4,
+            pcie_lanes: 16,
+            uses_gsp: true,
+        },
+        (ArchFamily::Ada, 0x194) => ChipSpecs {
+            name: b"NVIDIA GeForce RTX 4070 Ti\0",
+            short_name: b"AD104-A\0",
+            pci_device_id: 0x2782,
+            vram_mb: 12 * 1024,
+            bus_width_bits: 192,
+            sm_count: 60,
+            max_threads_per_sm: 1536,
+            cc_major: 8,
+            cc_minor: 9,
+            pcie_gen: 4,
+            pcie_lanes: 16,
+            uses_gsp: true,
+        },
+        (ArchFamily::Ada, _) => ChipSpecs {
             name: b"NVIDIA GeForce RTX 4090\0",
             short_name: b"AD102\0",
             pci_device_id: 0x2684,
@@ -209,7 +252,7 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             pcie_lanes: 16,
             uses_gsp: true,
         },
-        ArchFamily::Ampere => ChipSpecs {
+        (ArchFamily::Ampere, _) => ChipSpecs {
             name: b"NVIDIA GeForce RTX 3090\0",
             short_name: b"GA102\0",
             pci_device_id: 0x2204,
@@ -223,7 +266,7 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             pcie_lanes: 16,
             uses_gsp: true,
         },
-        ArchFamily::Turing => ChipSpecs {
+        (ArchFamily::Turing, _) => ChipSpecs {
             name: b"NVIDIA GeForce RTX 2080 Ti\0",
             short_name: b"TU102\0",
             pci_device_id: 0x1e04,
@@ -237,7 +280,7 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             pcie_lanes: 16,
             uses_gsp: true,
         },
-        ArchFamily::Pascal => ChipSpecs {
+        (ArchFamily::Pascal, _) => ChipSpecs {
             name: b"NVIDIA GeForce GTX 1080 Ti\0",
             short_name: b"GP102\0",
             pci_device_id: 0x1b06,
@@ -251,7 +294,7 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             pcie_lanes: 16,
             uses_gsp: false,
         },
-        ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => ChipSpecs {
+        (ArchFamily::Maxwell1 | ArchFamily::Maxwell2, _) => ChipSpecs {
             name: b"NVIDIA GeForce GTX 980 Ti\0",
             short_name: b"GM200\0",
             pci_device_id: 0x17c8,
@@ -265,7 +308,7 @@ fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             pcie_lanes: 16,
             uses_gsp: false,
         },
-        ArchFamily::Rubin => ChipSpecs {
+        (ArchFamily::Rubin, _) => ChipSpecs {
             name: b"NVIDIA Rubin GR100\0",
             short_name: b"GR100\0",
             pci_device_id: 0x3000,

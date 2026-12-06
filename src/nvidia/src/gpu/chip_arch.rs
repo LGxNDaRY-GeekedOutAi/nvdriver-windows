@@ -140,6 +140,22 @@ mod tests {
         assert!(gv.arch_family().unwrap().is_pre_gsp());
         assert_eq!(gv.arch_family().unwrap().mmu_format(), MmuFormat::Ver2);
 
+        // GB203 A1 (RTX 5080): arch=0x1b, impl=0x3, major=0xa, minor=0x1
+        let gb203_boot42 = (0x1b3_u32 << 20) | (0xa << 16) | (0x1 << 12);
+        let gb203 = BootId::decode(0, gb203_boot42);
+        assert_eq!(gb203.chip_id, 0x1b3);
+        assert_eq!(gb203.implementation, 0x3);
+        assert_eq!(gb203.arch_family(), Some(ArchFamily::Blackwell2));
+        assert_eq!(gb203.arch_family().unwrap().mmu_format(), MmuFormat::Ver3);
+
+        // AD103 A1 (RTX 4080 / RTX 4070 Ti SUPER): arch=0x19, impl=0x3, major=0xa, minor=0x1
+        let ad103_boot42 = (0x193_u32 << 20) | (0xa << 16) | (0x1 << 12);
+        let ad103 = BootId::decode(0, ad103_boot42);
+        assert_eq!(ad103.chip_id, 0x193);
+        assert_eq!(ad103.implementation, 0x3);
+        assert_eq!(ad103.arch_family(), Some(ArchFamily::Ada));
+        assert_eq!(ad103.arch_family().unwrap().mmu_format(), MmuFormat::Ver2);
+
         // Rubin GR100: arch=0x1c
         let gr100_boot42 = 0x1c0_u32 << 20;
         let gr = BootId::decode(0, gr100_boot42);

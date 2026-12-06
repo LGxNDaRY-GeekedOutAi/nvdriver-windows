@@ -3607,4 +3607,80 @@ mod tests {
             Err(NvStatus::OBJECT_NOT_FOUND)
         );
     }
+
+    #[test]
+    fn gb203_and_ad103_chip_specs_parity() {
+        use crate::gpu::chip_arch::{ArchFamily, BootId};
+        use crate::gpu::gsp_boot::GspAbiVersion;
+        use controls::cmd;
+
+        let gb203 = ProbedIdentity {
+            boot0: 0,
+            boot42: (0x1b3_u32 << 20) | (0xa << 16) | (0x1 << 12),
+            boot_id: BootId::decode(0, (0x1b3_u32 << 20) | (0xa << 16) | (0x1 << 12)),
+            arch_family: ArchFamily::Blackwell2,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: Some("gsp_ga10x.bin"),
+        };
+        let ad103 = ProbedIdentity {
+            boot0: 0,
+            boot42: (0x193_u32 << 20) | (0xa << 16) | (0x1 << 12),
+            boot_id: BootId::decode(0, (0x193_u32 << 20) | (0xa << 16) | (0x1 << 12)),
+            arch_family: ArchFamily::Ada,
+            gsp_abi: GspAbiVersion::R620,
+            gsp_firmware: Some("gsp_ga10x.bin"),
+        };
+
+        // GB203 (RTX 5080) short name + PCI device ID + arch info
+        let mut short = [0u8; 64];
+        assert_eq!(
+            controls::dispatch_rm_control(
+                Some(gb203),
+                cmd::NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING,
+                &mut short,
+            ),
+            NvStatus::OK
+        );
+        assert!(short.starts_with(b"GB203-A\0"));
+
+        let mut pci = [0u8; 16];
+        assert_eq!(
+            controls::dispatch_rm_control(
+                Some(gb203),
+                cmd::NV2080_CTRL_CMD_BUS_GET_PCI_INFO,
+                &mut pci,
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(
+            u32::from_le_bytes(pci[0..4].try_into().unwrap()),
+            0x2c02_10de
+        );
+
+        // AD103 (RTX 4080 / 4070 Ti SUPER) short name + PCI device ID
+        short.fill(0);
+        assert_eq!(
+            controls::dispatch_rm_control(
+                Some(ad103),
+                cmd::NV2080_CTRL_CMD_GPU_GET_SHORT_NAME_STRING,
+                &mut short,
+            ),
+            NvStatus::OK
+        );
+        assert!(short.starts_with(b"AD103-A\0"));
+
+        pci.fill(0);
+        assert_eq!(
+            controls::dispatch_rm_control(
+                Some(ad103),
+                cmd::NV2080_CTRL_CMD_BUS_GET_PCI_INFO,
+                &mut pci,
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(
+            u32::from_le_bytes(pci[0..4].try_into().unwrap()),
+            0x2704_10de
+        );
+    }
 }
