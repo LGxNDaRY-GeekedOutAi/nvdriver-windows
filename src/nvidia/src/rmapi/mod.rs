@@ -35,11 +35,13 @@ pub mod rm_class {
     pub const NV01_ROOT_CLIENT: u32 = 0x0000_0041;
     pub const NV01_DEVICE_0: u32 = 0x0000_0080;
     pub const NV20_SUBDEVICE_0: u32 = 0x0000_2080;
+    pub const NV50_P2P: u32 = 0x0000_503b;
 }
 
 const MAX_CLIENTS: usize = 32;
 const MAX_OBJECTS: usize = 128;
 const MAX_DMA_MAPPINGS: usize = 64;
+const MAX_P2P_LINKS: usize = 16;
 
 /// Default simulated GPU VA bump allocator base for `RM_MAP_MEMORY_DMA` (64 MiB aligned).
 const GPU_VA_BASE: u64 = 0x0000_0001_0000_0000;
@@ -105,6 +107,26 @@ impl PeerBar1Info {
     };
 }
 
+/// Tracked `NV50_P2P (0x503b)` peer-link object binding a local GPU to a peer GPU's BAR1 aperture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct P2pLinkEntry {
+    pub in_use: bool,
+    pub h_client: u32,
+    pub h_p2p: u32,
+    pub local_gpu_id: u32,
+    pub peer_gpu_id: u32,
+}
+
+impl P2pLinkEntry {
+    pub const EMPTY: Self = Self {
+        in_use: false,
+        h_client: 0,
+        h_p2p: 0,
+        local_gpu_id: 0,
+        peer_gpu_id: 0,
+    };
+}
+
 /// Stateful `#![no_std]` RM client/object/DMA handle server for Windows escape dispatch.
 pub struct RmServer {
     next_client_handle: u32,
@@ -116,6 +138,7 @@ pub struct RmServer {
     attached_gpu_count: usize,
     peer_bar1: [PeerBar1Info; 16],
     peer_bar1_count: usize,
+    p2p_links: [P2pLinkEntry; MAX_P2P_LINKS],
     clients: [u32; MAX_CLIENTS],
     objects: [RmObjectEntry; MAX_OBJECTS],
     dma_mappings: [DmaMappingEntry; MAX_DMA_MAPPINGS],
@@ -135,6 +158,7 @@ impl RmServer {
             attached_gpu_count: 1,
             peer_bar1: [PeerBar1Info::EMPTY; 16],
             peer_bar1_count: 0,
+            p2p_links: [P2pLinkEntry::EMPTY; MAX_P2P_LINKS],
             clients: [0; MAX_CLIENTS],
             objects: [RmObjectEntry::empty(); MAX_OBJECTS],
             dma_mappings: [DmaMappingEntry::empty(); MAX_DMA_MAPPINGS],
@@ -235,6 +259,75 @@ impl RmServer {
             .ok_or(NvStatus::INVALID_ARGUMENT)
     }
 
+    /// Binds an allocated `NV50_P2P (0x503b)` handle to `peer_gpu_id` after verifying the peer's
+    /// BAR1 aperture is registered and non-zero.
+    pub fn bind_p2p_link(
+        &mut self,
+        h_client: u32,
+        h_p2p: u32,
+        peer_gpu_id: u32,
+    ) -> Result<PeerBar1Info, NvStatus> {
+        if !self.has_client(h_client) {
+            return Err(NvStatus::INVALID_CLIENT);
+        }
+        if h_p2p == 0 {
+            return Err(NvStatus::INVALID_OBJECT_HANDLE);
+        }
+        let peer = self
+            .peer_bar1(peer_gpu_id)
+            .ok_or(NvStatus::OBJECT_NOT_FOUND)?;
+        if peer.bar1_phys == 0 || peer.bar1_size == 0 {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        if self
+            .p2p_links
+            .iter()
+            .any(|l| l.in_use && l.h_client == h_client && l.h_p2p == h_p2p)
+        {
+            return Err(NvStatus::STATE_IN_USE);
+        }
+        let slot = self
+            .p2p_links
+            .iter_mut()
+            .find(|l| !l.in_use)
+            .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?;
+        *slot = P2pLinkEntry {
+            in_use: true,
+            h_client,
+            h_p2p,
+            local_gpu_id: self.gpu_id,
+            peer_gpu_id,
+        };
+        Ok(peer)
+    }
+
+    /// Resolves an active `NV50_P2P` link and maps a bounds-checked range of the peer GPU's BAR1
+    /// aperture into `vaspace`, emitting uncached GMMU V2/V3 leaf PTEs into `pte_out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn map_p2p_bar1_into_vaspace(
+        &self,
+        h_client: u32,
+        h_p2p: u32,
+        peer_offset: u64,
+        num_pages: usize,
+        page_size: u64,
+        vaspace: &mut crate::mmu::VaSpace,
+        pte_out: Option<&mut [u64]>,
+    ) -> Result<u64, NvStatus> {
+        let link = self
+            .p2p_links
+            .iter()
+            .find(|l| l.in_use && l.h_client == h_client && l.h_p2p == h_p2p)
+            .ok_or(NvStatus::OBJECT_NOT_FOUND)?;
+        let span = (num_pages as u64)
+            .checked_mul(page_size)
+            .ok_or(NvStatus::INVALID_ARGUMENT)?;
+        let peer_phys = self.resolve_peer_bar1_phys(link.peer_gpu_id, peer_offset, span)?;
+        vaspace
+            .map_peer_bar1(peer_phys, num_pages, page_size, pte_out)
+            .map_err(|_| NvStatus::INVALID_ARGUMENT)
+    }
+
     pub const fn gpu_id(&self) -> u32 {
         self.gpu_id
     }
@@ -313,6 +406,11 @@ impl RmServer {
             return NvStatus::INVALID_CLIENT;
         }
         if h_object == h_root {
+            for l in &mut self.p2p_links {
+                if l.in_use && l.h_client == h_root {
+                    *l = P2pLinkEntry::EMPTY;
+                }
+            }
             for m in &mut self.dma_mappings {
                 if m.in_use && m.h_client == h_root {
                     *m = DmaMappingEntry::empty();
@@ -334,6 +432,11 @@ impl RmServer {
         for o in &mut self.objects {
             if o.in_use && o.h_client == h_root && o.h_object == h_object {
                 *o = RmObjectEntry::empty();
+                for l in &mut self.p2p_links {
+                    if l.in_use && l.h_client == h_root && l.h_p2p == h_object {
+                        *l = P2pLinkEntry::EMPTY;
+                    }
+                }
                 return NvStatus::OK;
             }
         }
@@ -3402,6 +3505,105 @@ mod tests {
         );
         assert_eq!(
             srv.resolve_peer_bar1_phys(0x0400, 0, 0x1000),
+            Err(NvStatus::OBJECT_NOT_FOUND)
+        );
+
+        // 5. End-to-end NV50_P2P (0x503b) bind + cross-GPU BAR1 PTE mapping on Blackwell (V3) & Ada (V2)
+        let h_client = srv
+            .alloc_object(0, 0, 0, rm_class::NV01_ROOT_CLIENT)
+            .unwrap();
+        let h_p2p_5080_to_4080 = 0x503b_0001;
+        let h_p2p_5080_to_4070tis = 0x503b_0002;
+        srv.alloc_object(h_client, h_client, h_p2p_5080_to_4080, rm_class::NV50_P2P)
+            .unwrap();
+        srv.alloc_object(
+            h_client,
+            h_client,
+            h_p2p_5080_to_4070tis,
+            rm_class::NV50_P2P,
+        )
+        .unwrap();
+        assert_eq!(
+            srv.bind_p2p_link(h_client, h_p2p_5080_to_4080, 0x0200)
+                .unwrap()
+                .bar1_phys,
+            0x0000_0044_0000_0000
+        );
+        assert_eq!(
+            srv.bind_p2p_link(h_client, h_p2p_5080_to_4070tis, 0x0300)
+                .unwrap()
+                .bar1_phys,
+            0x0000_0048_0000_0000
+        );
+
+        // Blackwell (RTX 5080) mapping 2x 2 MiB pages of RTX 4080 BAR1 (GMMU V3 SystemNonCoherent, uncached)
+        let mut bw_vas = crate::mmu::VaSpace::empty();
+        bw_vas.in_use = true;
+        bw_vas.arch = crate::mmu::Architecture::Blackwell;
+        let mut bw_ptes = [0u64; 2];
+        let bw_va = srv
+            .map_p2p_bar1_into_vaspace(
+                h_client,
+                h_p2p_5080_to_4080,
+                0x0040_0000,
+                2,
+                crate::mmu::M2,
+                &mut bw_vas,
+                Some(&mut bw_ptes),
+            )
+            .unwrap();
+        assert_eq!(bw_va & (crate::mmu::M2 - 1), 0);
+        let pte0 = crate::mmu::decode_pte(
+            crate::mmu::Architecture::Blackwell,
+            bw_ptes[0],
+            crate::mmu::M2,
+        )
+        .unwrap();
+        let pte1 = crate::mmu::decode_pte(
+            crate::mmu::Architecture::Blackwell,
+            bw_ptes[1],
+            crate::mmu::M2,
+        )
+        .unwrap();
+        assert_eq!(pte0.address, 0x0000_0044_0040_0000);
+        assert_eq!(pte1.address, 0x0000_0044_0060_0000);
+        assert_eq!(pte0.aperture, crate::mmu::Aperture::SystemNonCoherent);
+        assert!(!pte0.cached);
+
+        // Ada (RTX 4080 / 4070 Ti SUPER) mapping 4 KiB pages of peer BAR1 (GMMU V2 SystemCoherent, uncached)
+        let mut ada_vas = crate::mmu::VaSpace::empty();
+        ada_vas.in_use = true;
+        ada_vas.arch =
+            crate::mmu::Architecture::from_arch_family(crate::gpu::chip_arch::ArchFamily::Ada);
+        let mut ada_ptes = [0u64; 2];
+        let _ada_va = srv
+            .map_p2p_bar1_into_vaspace(
+                h_client,
+                h_p2p_5080_to_4070tis,
+                0x0010_0000,
+                2,
+                crate::mmu::K4,
+                &mut ada_vas,
+                Some(&mut ada_ptes),
+            )
+            .unwrap();
+        let ada_pte0 = crate::mmu::decode_pte(ada_vas.arch, ada_ptes[0], crate::mmu::K4).unwrap();
+        assert_eq!(ada_pte0.address, 0x0000_0048_0010_0000);
+        assert_eq!(ada_pte0.aperture, crate::mmu::Aperture::SystemCoherent);
+        assert!(!ada_pte0.cached);
+
+        // Freeing NV50_P2P object removes the peer link cleanly
+        assert_eq!(srv.free_object(h_client, h_p2p_5080_to_4080), NvStatus::OK);
+        assert_eq!(
+            srv.map_p2p_bar1_into_vaspace(
+                h_client,
+                h_p2p_5080_to_4080,
+                0,
+                1,
+                crate::mmu::K4,
+                &mut bw_vas,
+                None,
+            ),
             Err(NvStatus::OBJECT_NOT_FOUND)
         );
     }
