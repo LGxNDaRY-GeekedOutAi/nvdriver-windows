@@ -95,6 +95,8 @@ pub struct RmServer {
     vram_total: u64,
     vram_used: u64,
     gpu_id: u32,
+    attached_gpu_ids: [u32; 32],
+    attached_gpu_count: usize,
     clients: [u32; MAX_CLIENTS],
     objects: [RmObjectEntry; MAX_OBJECTS],
     dma_mappings: [DmaMappingEntry; MAX_DMA_MAPPINGS],
@@ -102,12 +104,16 @@ pub struct RmServer {
 
 impl RmServer {
     pub const fn new() -> Self {
+        let mut attached_gpu_ids = [0u32; 32];
+        attached_gpu_ids[0] = 0x0100;
         Self {
             next_client_handle: 0xC1D0_0001,
             next_gpu_va: GPU_VA_BASE,
             vram_total: DEFAULT_VRAM_BYTES,
             vram_used: 0,
             gpu_id: 0x0100,
+            attached_gpu_ids,
+            attached_gpu_count: 1,
             clients: [0; MAX_CLIENTS],
             objects: [RmObjectEntry::empty(); MAX_OBJECTS],
             dma_mappings: [DmaMappingEntry::empty(); MAX_DMA_MAPPINGS],
@@ -121,13 +127,41 @@ impl RmServer {
         self.vram_total = DEFAULT_VRAM_BYTES;
         self.vram_used = 0;
         self.gpu_id = 0x0100;
+        self.attached_gpu_ids[0] = 0x0100;
+        self.attached_gpu_count = 1;
     }
 
     /// Updates the reported adapter/GPU ID (e.g. `(pci_bus << 8)` = `0x0600` on Bus 6).
     pub fn set_gpu_id(&mut self, gpu_id: u32) {
         if gpu_id != 0 {
             self.gpu_id = gpu_id;
+            if self.attached_gpu_count <= 1 {
+                self.attached_gpu_ids[0] = gpu_id;
+                self.attached_gpu_count = 1;
+            }
         }
+    }
+
+    /// Updates the full list of attached GPU/adapter IDs across a multi-GPU system.
+    pub fn set_attached_gpu_ids(&mut self, ids: &[u32]) {
+        self.attached_gpu_ids = [0u32; 32];
+        let mut count = 0usize;
+        for &id in ids {
+            if id != 0 && count < 32 {
+                self.attached_gpu_ids[count] = id;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            self.attached_gpu_ids[0] = self.gpu_id;
+            count = 1;
+        }
+        self.attached_gpu_count = count;
+    }
+
+    /// Returns the active list of attached GPU/adapter IDs.
+    pub fn attached_gpu_ids(&self) -> &[u32] {
+        &self.attached_gpu_ids[..self.attached_gpu_count.min(32)]
     }
 
     pub const fn gpu_id(&self) -> u32 {
@@ -565,7 +599,13 @@ impl RmServer {
         if h_client != 0 && !self.has_object(h_client, h_object) {
             return NvStatus::OBJECT_NOT_FOUND;
         }
-        controls::dispatch_rm_control_with_gpu_id(identity, self.gpu_id, cmd, params)
+        controls::dispatch_rm_control_with_attached_ids(
+            identity,
+            self.gpu_id,
+            self.attached_gpu_ids(),
+            cmd,
+            params,
+        )
     }
 
     #[inline(never)]
@@ -755,7 +795,7 @@ impl RmServer {
                 }
                 let info = CommonProcessAdapterInfo {
                     adapter_id: 1,
-                    gpu_id: 0x0100,
+                    gpu_id: self.gpu_id,
                     chip_id,
                     wddm_version: 0x3300,
                     flags: controls::SYSTEM_FEATURES_UNLOCKED_MASK,
@@ -1068,8 +1108,10 @@ impl RmServer {
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
         req.adapter_ids = [0; 32];
         if req.mode == 1 {
-            req.adapter_count = 1;
-            req.adapter_ids[0] = self.gpu_id;
+            let ids = self.attached_gpu_ids();
+            let count = ids.len().min(32);
+            req.adapter_count = count as u32;
+            req.adapter_ids[..count].copy_from_slice(&ids[..count]);
         } else {
             req.adapter_count = 0;
         }
@@ -3163,6 +3205,93 @@ mod tests {
         assert_eq!(
             u64::from_le_bytes(classlist[8..16].try_into().unwrap()),
             0x0000_7ff0_1234_5678
+        );
+    }
+
+    #[test]
+    fn multi_gpu_enum_attached_ids_and_p2p_caps() {
+        use controls::cmd;
+        let mut srv = RmServer::new();
+        srv.set_gpu_id(0x0100);
+        srv.set_attached_gpu_ids(&[0x0100, 0x0200, 0x0300]);
+
+        // 1. NvAdminEnumAdapters (mode=1 WDDM) returns all 3 adapters matching live 621.35 wire capture
+        let mut enum_buf = [0u8; NvAdminEnumAdapters::SIZE];
+        enum_buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            srv.dispatch_admin_enum_adapters(&mut enum_buf).unwrap(),
+            NvAdminEnumAdapters::SIZE
+        );
+        let rep = NvAdminEnumAdapters::decode(&enum_buf).unwrap();
+        assert_eq!(rep.adapter_count, 3);
+        assert_eq!(&rep.adapter_ids[..4], &[0x0100, 0x0200, 0x0300, 0]);
+
+        // 2. GPU_GET_ATTACHED_IDS (128B) & GPU_GET_PROBED_IDS (384B) return [0x100, 0x200, 0x300, 0xFFFFFFFF...]
+        let mut attached = [0u8; 128];
+        assert_eq!(
+            srv.dispatch_control_params(
+                None,
+                0,
+                0,
+                cmd::NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS,
+                &mut attached
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(
+            u32::from_le_bytes(attached[0..4].try_into().unwrap()),
+            0x0100
+        );
+        assert_eq!(
+            u32::from_le_bytes(attached[4..8].try_into().unwrap()),
+            0x0200
+        );
+        assert_eq!(
+            u32::from_le_bytes(attached[8..12].try_into().unwrap()),
+            0x0300
+        );
+        assert_eq!(
+            u32::from_le_bytes(attached[12..16].try_into().unwrap()),
+            u32::MAX
+        );
+
+        let mut probed = [0u8; 384];
+        assert_eq!(
+            srv.dispatch_control_params(
+                None,
+                0,
+                0,
+                cmd::NV0000_CTRL_CMD_GPU_GET_PROBED_IDS,
+                &mut probed
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(u32::from_le_bytes(probed[0..4].try_into().unwrap()), 0x0100);
+        assert_eq!(u32::from_le_bytes(probed[4..8].try_into().unwrap()), 0x0200);
+        assert_eq!(
+            u32::from_le_bytes(probed[8..12].try_into().unwrap()),
+            0x0300
+        );
+        assert_eq!(
+            u32::from_le_bytes(probed[12..16].try_into().unwrap()),
+            u32::MAX
+        );
+
+        // 3. SYSTEM_GET_P2P_CAPS_V2 advertises unlocked PCIe/BAR1 P2P
+        let mut p2p = [0u8; 32];
+        assert_eq!(
+            srv.dispatch_control_params(
+                None,
+                0,
+                0,
+                cmd::NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_V2,
+                &mut p2p
+            ),
+            NvStatus::OK
+        );
+        assert_eq!(
+            u32::from_le_bytes(p2p[8..12].try_into().unwrap()),
+            controls::P2P_CAPS_UNLOCKED_MASK
         );
     }
 }
