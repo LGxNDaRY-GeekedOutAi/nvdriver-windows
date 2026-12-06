@@ -25,7 +25,7 @@ use nv_win_abi::wddm::{
     IOCTL_NV_ADMIN_ESCAPE, NVL_ESC_HEADER_BYTES, NVL_ESC_STATUS_SUCCESS,
 };
 use nv_win_abi::{NtStatus, NvStatus, RmControl, Wire};
-use nv_win_core::rmapi::{rm_class, RmServer};
+use nv_win_core::rmapi::{rm_class, PeerBar1Info, RmServer};
 
 /// Verified `DeviceType` passed to `IoCreateDeviceSecure` in `nvlddmkm.sys` (`0x141996a55`).
 pub const NV_ADMIN_DEVICE_TYPE: u32 = 0x90DE;
@@ -44,10 +44,12 @@ static ADMIN_LOCK: SpinLock = SpinLock::uninit();
 static SAVED_DXGK_MAJOR: [AtomicUsize; IRP_MJ_COUNT] =
     [const { AtomicUsize::new(0) }; IRP_MJ_COUNT];
 
-/// Synchronizes the active attached GPU ID list across every registered adapter's `RmServer`.
+/// Synchronizes the active attached GPU ID list and peer BAR1 apertures across every
+/// registered adapter's `RmServer`.
 #[inline(never)]
 fn sync_attached_gpu_ids() {
     let mut ids = [0u32; MAX_REGISTERED_ADAPTERS];
+    let mut peers = [PeerBar1Info::EMPTY; MAX_REGISTERED_ADAPTERS];
     let mut count = 0usize;
     for slot in &ADAPTER_REGISTRY {
         let ptr = slot.load(Ordering::Acquire);
@@ -56,6 +58,11 @@ fn sync_attached_gpu_ids() {
             let gid = ctx.rm_server.gpu_id();
             if gid != 0 {
                 ids[count] = gid;
+                peers[count] = PeerBar1Info {
+                    gpu_id: gid,
+                    bar1_phys: ctx.adapter.bar1.physical_address,
+                    bar1_size: ctx.adapter.bar1.size,
+                };
                 count += 1;
             }
         }
@@ -66,6 +73,7 @@ fn sync_attached_gpu_ids() {
             let ctx = unsafe { &mut *ptr };
             let _guard = unsafe { ctx.state_lock.lock_raise_to_dpc() };
             ctx.rm_server.set_attached_gpu_ids(&ids[..count]);
+            ctx.rm_server.set_peer_bar1_table(&peers[..count]);
         }
     }
 }

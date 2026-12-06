@@ -88,6 +88,23 @@ impl RmObjectEntry {
     }
 }
 
+/// Per-peer PCIe BAR1 physical aperture metadata synchronized across a multi-GPU system
+/// for cross-adapter BAR1 P2P (`NV50_P2P` / peer GMMU PTE programming).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PeerBar1Info {
+    pub gpu_id: u32,
+    pub bar1_phys: u64,
+    pub bar1_size: u64,
+}
+
+impl PeerBar1Info {
+    pub const EMPTY: Self = Self {
+        gpu_id: 0,
+        bar1_phys: 0,
+        bar1_size: 0,
+    };
+}
+
 /// Stateful `#![no_std]` RM client/object/DMA handle server for Windows escape dispatch.
 pub struct RmServer {
     next_client_handle: u32,
@@ -97,6 +114,8 @@ pub struct RmServer {
     gpu_id: u32,
     attached_gpu_ids: [u32; 32],
     attached_gpu_count: usize,
+    peer_bar1: [PeerBar1Info; 16],
+    peer_bar1_count: usize,
     clients: [u32; MAX_CLIENTS],
     objects: [RmObjectEntry; MAX_OBJECTS],
     dma_mappings: [DmaMappingEntry; MAX_DMA_MAPPINGS],
@@ -114,6 +133,8 @@ impl RmServer {
             gpu_id: 0x0100,
             attached_gpu_ids,
             attached_gpu_count: 1,
+            peer_bar1: [PeerBar1Info::EMPTY; 16],
+            peer_bar1_count: 0,
             clients: [0; MAX_CLIENTS],
             objects: [RmObjectEntry::empty(); MAX_OBJECTS],
             dma_mappings: [DmaMappingEntry::empty(); MAX_DMA_MAPPINGS],
@@ -129,6 +150,7 @@ impl RmServer {
         self.gpu_id = 0x0100;
         self.attached_gpu_ids[0] = 0x0100;
         self.attached_gpu_count = 1;
+        self.peer_bar1_count = 0;
     }
 
     /// Updates the reported adapter/GPU ID (e.g. `(pci_bus << 8)` = `0x0600` on Bus 6).
@@ -162,6 +184,55 @@ impl RmServer {
     /// Returns the active list of attached GPU/adapter IDs.
     pub fn attached_gpu_ids(&self) -> &[u32] {
         &self.attached_gpu_ids[..self.attached_gpu_count.min(32)]
+    }
+
+    /// Synchronizes peer PCIe BAR1 apertures across all active adapters for cross-GPU P2P.
+    pub fn set_peer_bar1_table(&mut self, peers: &[PeerBar1Info]) {
+        self.peer_bar1 = [PeerBar1Info::EMPTY; 16];
+        let mut count = 0usize;
+        for &peer in peers {
+            if peer.gpu_id != 0 && count < self.peer_bar1.len() {
+                self.peer_bar1[count] = peer;
+                count += 1;
+            }
+        }
+        self.peer_bar1_count = count;
+    }
+
+    /// Looks up a peer GPU's PCIe BAR1 aperture metadata by `peer_gpu_id`.
+    pub fn peer_bar1(&self, peer_gpu_id: u32) -> Option<PeerBar1Info> {
+        self.peer_bar1[..self.peer_bar1_count.min(self.peer_bar1.len())]
+            .iter()
+            .copied()
+            .find(|p| p.gpu_id == peer_gpu_id)
+    }
+
+    /// Resolves a bounds-checked PCIe physical address inside a peer GPU's BAR1 aperture
+    /// for cross-adapter BAR1 P2P mapping (`NV50_P2P` / peer GMMU PTEs).
+    pub fn resolve_peer_bar1_phys(
+        &self,
+        peer_gpu_id: u32,
+        offset: u64,
+        length: u64,
+    ) -> Result<u64, NvStatus> {
+        if length == 0 {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let peer = self
+            .peer_bar1(peer_gpu_id)
+            .ok_or(NvStatus::OBJECT_NOT_FOUND)?;
+        if peer.bar1_phys == 0 || peer.bar1_size == 0 {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        let end = offset
+            .checked_add(length)
+            .ok_or(NvStatus::INVALID_ARGUMENT)?;
+        if end > peer.bar1_size {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        peer.bar1_phys
+            .checked_add(offset)
+            .ok_or(NvStatus::INVALID_ARGUMENT)
     }
 
     pub const fn gpu_id(&self) -> u32 {
@@ -3292,6 +3363,46 @@ mod tests {
         assert_eq!(
             u32::from_le_bytes(p2p[8..12].try_into().unwrap()),
             controls::P2P_CAPS_UNLOCKED_MASK
+        );
+
+        // 4. Cross-adapter BAR1 P2P aperture resolution (3x 16 GiB ReBAR GPUs: 5080 + 4080 + 4070 Ti SUPER)
+        let sixteen_gib = 16u64 * 1024 * 1024 * 1024;
+        srv.set_peer_bar1_table(&[
+            PeerBar1Info {
+                gpu_id: 0x0100,
+                bar1_phys: 0x0000_0040_0000_0000,
+                bar1_size: sixteen_gib,
+            },
+            PeerBar1Info {
+                gpu_id: 0x0200,
+                bar1_phys: 0x0000_0044_0000_0000,
+                bar1_size: sixteen_gib,
+            },
+            PeerBar1Info {
+                gpu_id: 0x0300,
+                bar1_phys: 0x0000_0048_0000_0000,
+                bar1_size: sixteen_gib,
+            },
+        ]);
+        assert_eq!(
+            srv.resolve_peer_bar1_phys(0x0200, 0x0020_0000, 0x0010_0000),
+            Ok(0x0000_0044_0020_0000)
+        );
+        assert_eq!(
+            srv.resolve_peer_bar1_phys(0x0300, sixteen_gib - 0x1000, 0x1000),
+            Ok(0x0000_0048_0000_0000 + sixteen_gib - 0x1000)
+        );
+        assert_eq!(
+            srv.resolve_peer_bar1_phys(0x0300, sixteen_gib, 0x1000),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            srv.resolve_peer_bar1_phys(0x0200, 0, 0),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            srv.resolve_peer_bar1_phys(0x0400, 0, 0x1000),
+            Err(NvStatus::OBJECT_NOT_FOUND)
         );
     }
 }
